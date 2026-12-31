@@ -22,7 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 BASE_DIR = "/opt/altare-rewards"
 SESSION_FILE = os.path.join(BASE_DIR, "session.json")
@@ -180,8 +180,11 @@ def finish(token, expires, note=""):
     sess = load_session()
     old = sess.get("token")
     sess["token"] = token
-    if expires:
-        sess["token_expires_at"] = expires
+    if not expires:
+        # 服务端不下发 Expires（会话型 cookie），按实测的 7 天窗口推算，避免过期时间永不过期
+        expires = (datetime.now(timezone.utc) + timedelta(days=7)).strftime(
+            "%Y-%m-%dT%H:%M:%S.000Z")
+    sess["token_expires_at"] = expires
     sess["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     save_session(sess)
 
