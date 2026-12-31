@@ -1,0 +1,11 @@
+[Unit]
+Description=Altare session auto-renew timer
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=6h
+AccuracySec=1min
+Unit=altare-renew.service
+
+[Install]
+WantedBy=timers.target

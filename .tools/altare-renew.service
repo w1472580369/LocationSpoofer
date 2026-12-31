@@ -1,0 +1,11 @@
+[Unit]
+Description=Altare session auto-renew (login with stored credentials)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/altare-rewards
+ExecStart=/usr/bin/python3 /opt/altare-rewards/altare_renew.py
+MemoryMax=120M
+TimeoutStartSec=180
