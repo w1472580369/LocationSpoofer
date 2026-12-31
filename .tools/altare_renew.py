@@ -3,16 +3,22 @@
 """Altare 会话自动续期
 
 用 /opt/altare-rewards/.cred 里保存的账号密码调用 POST /api/auth/login 换取新的
-altare_session，校验有效后写回 session.json 并重启 altare-afk，实现免手工续期。
+altare_session，校验有效后写回 session.json 并重启 altare-afk。
+
+若登录触发邮箱验证（new_location 等风控），脚本会把 challenge 待办写到
+.challenge.json 并推送，等你收到验证码后执行：
+  altare_renew.py --code 123456
 
 用法:
-  altare_renew.py            # 剩余不足 RENEW_BEFORE_DAYS 天才续期，否则跳过
-  altare_renew.py --force    # 强制续期（用于首次验证）
+  altare_renew.py                 # 剩余不足 RENEW_BEFORE_DAYS 天才续期
+  altare_renew.py --force         # 强制续期（首次验证用）
+  altare_renew.py --code 123456   # 提交邮箱验证码完成本次登录
 """
 import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,6 +27,7 @@ from datetime import datetime, timezone
 BASE_DIR = "/opt/altare-rewards"
 SESSION_FILE = os.path.join(BASE_DIR, "session.json")
 CRED_FILE = os.path.join(BASE_DIR, ".cred")
+PENDING_FILE = os.path.join(BASE_DIR, ".challenge.json")
 LOG_FILE = os.path.join(BASE_DIR, "altare.log")
 
 API = "https://console.altare.gg"
@@ -28,6 +35,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 SCT_KEY = "SCT430733TOmSyf7ZkyxJzE3IRkOm9oh6c"
 RENEW_BEFORE_DAYS = 3.0
+CHALLENGE_TTL = 900  # 秒
 
 
 def log(msg):
@@ -92,7 +100,7 @@ def days_left(sess):
         return None
 
 
-def api(path, token=None, token_header=True):
+def api(path, token=None):
     req = urllib.request.Request(API + path)
     req.add_header("User-Agent", UA)
     req.add_header("Accept", "application/json")
@@ -107,9 +115,9 @@ def api(path, token=None, token_header=True):
         return 0, str(e)
 
 
-def login(identifier, password):
-    body = json.dumps({"identifier": identifier, "password": password}).encode()
-    req = urllib.request.Request(API + "/api/auth/login", data=body, method="POST")
+def post_json(path, payload):
+    body = json.dumps(payload).encode()
+    req = urllib.request.Request(API + path, data=body, method="POST")
     req.add_header("User-Agent", UA)
     req.add_header("Content-Type", "application/json")
     req.add_header("Accept", "application/json")
@@ -137,9 +145,9 @@ def pick_token(headers, body):
             for attr in c.split(";")[1:]:
                 a = attr.strip()
                 if a.lower().startswith("expires="):
-                    raw = a.split("=", 1)[1]
                     try:
-                        dt = datetime.strptime(raw, "%a, %d %b %Y %H:%M:%S %Z")
+                        dt = datetime.strptime(a.split("=", 1)[1],
+                                               "%a, %d %b %Y %H:%M:%S %Z")
                         expires = dt.replace(tzinfo=timezone.utc).strftime(
                             "%Y-%m-%dT%H:%M:%S.000Z")
                     except Exception:
@@ -161,50 +169,15 @@ def pick_token(headers, body):
     return token, expires
 
 
-def main():
-    force = "--force" in sys.argv
-
-    sess = load_session()
-    left = days_left(sess)
-    if not force and left is not None and left > RENEW_BEFORE_DAYS:
-        log("剩余 %.1f 天，未到续期阈值(%s 天)，跳过" % (left, RENEW_BEFORE_DAYS))
-        return 0
-
-    try:
-        identifier, password = load_cred()
-    except Exception as e:
-        log("读取凭据失败: %s（请写入 %s）" % (e, CRED_FILE))
-        push("⚠️ Altare 自动续期未配置", "缺少或无法读取 `%s`。\n\n当前会话剩余 %s 天，"
-             "到期后需重新导出 `altare_session`。" % (CRED_FILE, "%.1f" % left if left else "未知"))
-        return 2
-
-    log("开始续期（当前剩余 %s 天，阈值 %s 天）"
-        % ("%.1f" % left if left is not None else "未知", RENEW_BEFORE_DAYS))
-    status, headers, body = login(identifier, password)
-    if status == 429:
-        log("登录被限流(429)，本次跳过")
-        return 0
-    if status != 200:
-        log("登录失败 HTTP %s：%s" % (status, body[:200]))
-        push("❌ Altare 自动续期失败",
-             "登录接口返回 HTTP %s。\n\n`%s`\n\n旧 token 仍在使用，到期前请检查密码是否正确。"
-             % (status, body[:200]))
-        return 1
-
-    token, expires = pick_token(headers, body)
-    if not token:
-        log("登录成功但未拿到 token：%s" % body[:200])
-        push("❌ Altare 自动续期失败", "登录返回 200 但没有 `altare_session`。\n\n`%s`"
-             % body[:200])
-        return 1
-
+def finish(token, expires, note=""):
+    """校验新 token 并落盘、重启 AFK。"""
     code, _ = api("/api/tenants", token=token)
     if code != 200:
         log("新 token 校验失败 HTTP %s" % code)
-        push("❌ Altare 自动续期失败", "登录拿到的新 token 校验失败（HTTP %s），未写入。"
-             % code)
+        push("❌ Altare 自动续期失败", "拿到的新 token 校验失败（HTTP %s），未写入。" % code)
         return 1
 
+    sess = load_session()
     old = sess.get("token")
     sess["token"] = token
     if expires:
@@ -215,12 +188,109 @@ def main():
     subprocess.run(["systemctl", "restart", "altare-afk.service"],
                    timeout=60, capture_output=True)
 
-    new_left = days_left(sess)
-    log("续期完成：token %s... -> %s...，剩余 %s 天%s"
-        % ((old or "")[:6], token[:6],
-           "%.1f" % new_left if new_left is not None else "未知",
-           "（旧 token 已替换）" if old != token else "（token 未变，服务端仅延长了有效期）"))
+    left = days_left(sess)
+    log("续期完成%s：%s... -> %s...，剩余 %s 天"
+        % (note, (old or "")[:6], token[:6],
+           "%.1f" % left if left is not None else "未知"))
+    if os.path.exists(PENDING_FILE):
+        os.remove(PENDING_FILE)
     return 0
+
+
+def submit_code(code):
+    try:
+        pending = json.load(open(PENDING_FILE, encoding="utf-8"))
+    except Exception:
+        log("没有待验证的登录（.challenge.json 不存在），请先执行一次续期")
+        return 2
+
+    age = time.time() - pending.get("ts", 0)
+    if age > CHALLENGE_TTL:
+        log("验证码会话已过期（%.0f 秒前发起），请重新执行一次续期" % age)
+        return 2
+
+    log("提交验证码，challenge=%s" % pending.get("id"))
+    status, headers, body = post_json("/api/auth/login/challenge",
+                                      {"challengeId": pending["id"], "code": code})
+    if status != 200:
+        log("验证码校验失败 HTTP %s：%s" % (status, body[:200]))
+        push("❌ Altare 验证码校验失败", "HTTP %s\n\n`%s`" % (status, body[:200]))
+        return 1
+
+    token, expires = pick_token(headers, body)
+    if not token:
+        log("验证通过但未拿到 token：%s" % body[:200])
+        return 1
+    return finish(token, expires, "（邮箱验证后）")
+
+
+def main():
+    argv = sys.argv[1:]
+    if "--code" in argv:
+        i = argv.index("--code")
+        code = argv[i + 1] if len(argv) > i + 1 else ""
+        if not code.strip():
+            log("缺少验证码：altare_renew.py --code 123456")
+            return 2
+        return submit_code(code.strip())
+
+    force = "--force" in argv
+    sess = load_session()
+    left = days_left(sess)
+    if not force and left is not None and left > RENEW_BEFORE_DAYS:
+        log("剩余 %.1f 天，未到续期阈值(%s 天)，跳过" % (left, RENEW_BEFORE_DAYS))
+        return 0
+
+    try:
+        identifier, password = load_cred()
+    except Exception as e:
+        log("读取凭据失败: %s（请写入 %s）" % (e, CRED_FILE))
+        push("⚠️ Altare 自动续期未配置",
+             "缺少或无法读取 `%s`。当前剩余 %s 天，到期后需重新导出 `altare_session`。"
+             % (CRED_FILE, "%.1f" % left if left is not None else "未知"))
+        return 2
+
+    log("开始续期（当前剩余 %s 天，阈值 %s 天）"
+        % ("%.1f" % left if left is not None else "未知", RENEW_BEFORE_DAYS))
+    status, headers, body = post_json("/api/auth/login",
+                                      {"identifier": identifier, "password": password})
+    if status == 429:
+        log("登录被限流(429)，本次跳过")
+        return 0
+    if status != 200:
+        log("登录失败 HTTP %s：%s" % (status, body[:200]))
+        push("❌ Altare 自动续期失败",
+             "登录接口返回 HTTP %s。\n\n`%s`\n\n旧 token 仍在使用，请检查密码。"
+             % (status, body[:200]))
+        return 1
+
+    try:
+        parsed = json.loads(body)
+    except Exception:
+        parsed = {}
+
+    if isinstance(parsed.get("challenge"), dict):
+        ch = parsed["challenge"]
+        with open(PENDING_FILE, "w", encoding="utf-8") as f:
+            json.dump({"id": ch.get("id"), "email": ch.get("email"),
+                       "reason": ch.get("reason"), "ts": time.time()}, f)
+        os.chmod(PENDING_FILE, 0o600)
+        log("登录触发邮箱验证（%s / %s），已推送，等待验证码"
+            % (ch.get("email"), ch.get("reason")))
+        push("📮 Altare 登录需要邮箱验证码",
+             "原因：`%s`，验证码已发到 `%s`（15 分钟内有效）。\n\n"
+             "收到后执行：`/opt/altare-rewards/altare_renew.py --code 123456`\n\n"
+             "旧 token 仍在正常工作，本次不续期也不影响签到。"
+             % (ch.get("reason"), ch.get("email")))
+        return 3
+
+    token, expires = pick_token(headers, body)
+    if not token:
+        log("登录成功但未拿到 token：%s" % body[:200])
+        push("❌ Altare 自动续期失败", "登录返回 200 但没有 `altare_session`。\n\n`%s`"
+             % body[:200])
+        return 1
+    return finish(token, expires)
 
 
 if __name__ == "__main__":
